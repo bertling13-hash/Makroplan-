@@ -1,0 +1,26 @@
+/* Run: node --test regional-offers-transport.test.cjs. Synthetic responses only. */
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const vm=require('node:vm');
+const html=fs.readFileSync(process.env.MAKROPLAN_HTML||path.join(__dirname,'MakroPlan_3.1.0-beta.1-dev.4.html'),'utf8');
+const mods=JSON.parse(html.match(/const embeddedModules=(\{[^\n]*\});/)[1]);
+const ctx={module:{exports:{}},URL,TextDecoder,TextEncoder,AbortController,setTimeout,clearTimeout};
+vm.runInNewContext(mods['regional-offers.js'],ctx);
+const api=ctx.module.exports,url='https://example.invalid/offers';
+const req=(fetcher,signal,timeoutMs=200)=>api.fetchJSON(url,signal,{fetcher,timeoutMs});
+const code=c=>e=>e.offerCode===c;
+test('valid JSON and restrictive fetch options',async()=>{const data=await req(async(u,o)=>{assert.equal(u,url);assert.equal(o.credentials,'omit');assert.equal(o.redirect,'error');assert.equal(o.referrerPolicy,'no-referrer');assert.equal(o.cache,'no-store');return new Response('{"ok":true}');});assert.equal(data.ok,true);});
+for(const status of [401,403,404,410,429,500,503])test('HTTP '+status+' preserved',async()=>{await assert.rejects(req(async()=>new Response('',{status})),e=>e.offerCode==='http'&&e.httpStatus===status&&api.errorMessage(e).length>0);});
+test('network failure classified without leaking URL',async()=>{await assert.rejects(req(async()=>{throw new TypeError('secret URL');}),e=>e.offerCode==='network'&&!api.errorMessage(e).includes('secret'));});
+test('invalid JSON classified',async()=>assert.rejects(req(async()=>new Response('<html>')),code('format')));
+test('oversize declared body rejected',async()=>assert.rejects(req(async()=>new Response('{}',{headers:{'content-length':String(api.MAX_BYTES+1)}})),code('format')));
+test('oversize streamed body rejected',async()=>assert.rejects(req(async()=>new Response(new Uint8Array(api.MAX_BYTES+1))),code('format')));
+test('invalid UTF-8 rejected',async()=>assert.rejects(req(async()=>new Response(new Uint8Array([0xff]))),code('format')));
+test('pre-aborted request never invokes fetch',async()=>{const c=new AbortController();c.abort();let called=false;await assert.rejects(req(async()=>{called=true;},c.signal),code('cancelled'));assert.equal(called,false);});
+test('in-flight cancellation aborts transport',async()=>{const c=new AbortController();let s;const p=req((u,o)=>{s=o.signal;return new Promise(()=>{});},c.signal);c.abort();await assert.rejects(p,code('cancelled'));assert.equal(s.aborted,true);});
+test('timeout even if fetch does not settle',async()=>{let s;await assert.rejects(req((u,o)=>{s=o.signal;return new Promise(()=>{});},undefined,10),code('timeout'));assert.equal(s.aborted,true);});
+test('timeout includes body consumption',async()=>{await assert.rejects(req(async()=>({ok:true,headers:new Headers(),text:()=>new Promise(()=>{})}),undefined,10),code('timeout'));});
+test('HTTPS only: insecure endpoint never reaches fetch',async()=>{let called=false;await assert.rejects(api.fetchJSON('http://example.invalid',undefined,{fetcher:()=>{called=true;}}));assert.equal(called,false);});
+test('all previous modules except transport and UI remain identical',{skip:!fs.existsSync(path.join(__dirname,'MakroPlan_3.1.0-beta.1-dev.3.html'))},()=>{const old=JSON.parse(fs.readFileSync(path.join(__dirname,'MakroPlan_3.1.0-beta.1-dev.3.html'),'utf8').match(/const embeddedModules=(\{[^\n]*\});/)[1]);for(const k of Object.keys(old))if(!['regional-offers.js','live-offers-ui.js'].includes(k))assert.equal(mods[k],old[k],k);});
